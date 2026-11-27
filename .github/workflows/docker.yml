@@ -1,8 +1,13 @@
 name: Build and publish Docker image to GitHub Releases
 
+# 方案 B：
+#   1) 先构建 amd64 并立即创建/发布 Release（约 3-5 分钟即可拿到 amd64 包）；
+#   2) 随后“尽力”构建 arm64，成功则把 arm64 包追加到同一个 Release；
+#   3) arm64 失败或很慢都不会阻塞 amd64 的发布（该 job 设了 continue-on-error）。
+#
 # 触发方式：
-#   1) 打 tag 推送，例如： git tag v1.0.0 && git push origin v1.0.0
-#   2) 或在 Actions 页面手动 “Run workflow”，填入一个版本号（如 v1.0.0）
+#   - 打 tag 推送： git tag v1.0.0 && git push origin v1.0.0
+#   - 或在 Actions 页面手动 Run workflow，填入版本号
 on:
   push:
     tags:
@@ -19,16 +24,55 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  # ① amd64：构建 + 打包 + 立即发布 Release
+  build-release-amd64:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux/amd64
-            arch: amd64
-          - platform: linux/arm64
-            arch: arm64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version tag
+        id: vars
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image (linux/amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.rust
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ysp-yang:latest
+
+      - name: Package image as docker-archive (.tar.gz)
+        run: |
+          OUT="ysp-yang-${{ steps.vars.outputs.tag }}-amd64.tar.gz"
+          docker save ysp-yang:latest | gzip -9 > "$OUT"
+          ls -lh "$OUT"
+
+      - name: Publish amd64 to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.vars.outputs.tag }}
+          name: ${{ steps.vars.outputs.tag }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: ysp-yang-${{ steps.vars.outputs.tag }}-amd64.tar.gz
+
+  # ② arm64：amd64 发布后“尽力”构建并追加到同一个 Release（失败不影响 amd64）
+  build-release-arm64:
+    needs: build-release-amd64
+    runs-on: ubuntu-latest
+    continue-on-error: true
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -48,54 +92,25 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build image (${{ matrix.platform }})
+      - name: Build image (linux/arm64)
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile.rust
-          platforms: ${{ matrix.platform }}
+          platforms: linux/arm64
           load: true
           push: false
           tags: ysp-yang:latest
 
       - name: Package image as docker-archive (.tar.gz)
         run: |
-          OUT="ysp-yang-${{ steps.vars.outputs.tag }}-${{ matrix.arch }}.tar.gz"
+          OUT="ysp-yang-${{ steps.vars.outputs.tag }}-arm64.tar.gz"
           docker save ysp-yang:latest | gzip -9 > "$OUT"
           ls -lh "$OUT"
 
-      - name: Upload packaged image as workflow artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: image-${{ matrix.arch }}
-          path: ysp-yang-${{ steps.vars.outputs.tag }}-${{ matrix.arch }}.tar.gz
-          if-no-files-found: error
-          retention-days: 7
-
-  release:
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download all packaged images
-        uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Resolve version tag
-        id: vars
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Publish to GitHub Release
+      - name: Append arm64 to the same GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.vars.outputs.tag }}
-          name: ${{ steps.vars.outputs.tag }}
-          generate_release_notes: true
           fail_on_unmatched_files: true
-          files: dist/*.tar.gz
+          files: ysp-yang-${{ steps.vars.outputs.tag }}-arm64.tar.gz
