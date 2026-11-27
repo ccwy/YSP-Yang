@@ -1,0 +1,24 @@
+# YSP-Yang 央视频直播代理 —— 群晖 DS224+ (x86_64/amd64) Docker 部署
+#
+# 前置：先从本仓库 Releases 下载 ysp-yang-<版本>-amd64.tar.gz 并导入镜像：
+#   sudo docker load -i ysp-yang-<版本>-amd64.tar.gz     # 导入后镜像名为 ysp-yang:latest
+#
+# 使用：把本文件放到 /volume1/docker/ysp/ ，在该目录执行：
+#   sudo docker compose up -d
+services:
+  ysp-yang:
+    image: ysp-yang:latest
+    container_name: ysp-yang
+    restart: unless-stopped
+    ports:
+      # 左侧为群晖对外端口(可改)，右侧为容器内固定端口 8787，勿改
+      - "19980:8787"
+    environment:
+      - TZ=Asia/Shanghai
+      # 想看运行日志就设为 info（默认只输出 warn）
+      - RUST_LOG=info
+    # ---- 自定义频道表（可选）----
+    # 镜像内已内置频道表，不挂载也能直接跑。想自己改频道时：把 channels.yaml 拷到
+    # /volume1/docker/ysp/channels.yaml ，取消下面两行注释后重启即可。
+    # volumes:
+    #   - /volume1/docker/ysp/channels.yaml:/app/channels.yaml

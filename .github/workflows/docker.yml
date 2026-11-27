@@ -56,12 +56,12 @@ jobs:
           platforms: ${{ matrix.platform }}
           load: true
           push: false
-          tags: ysp-yang:${{ steps.vars.outputs.tag }}
+          tags: ysp-yang:latest
 
       - name: Package image as docker-archive (.tar.gz)
         run: |
           OUT="ysp-yang-${{ steps.vars.outputs.tag }}-${{ matrix.arch }}.tar.gz"
-          docker save ysp-yang:${{ steps.vars.outputs.tag }} | gzip -9 > "$OUT"
+          docker save ysp-yang:latest | gzip -9 > "$OUT"
           ls -lh "$OUT"
 
       - name: Upload packaged image as workflow artifact
