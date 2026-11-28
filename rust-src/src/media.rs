@@ -332,7 +332,13 @@ impl MediaPipeline {
         }
         let input = response.bytes().await?;
         let (output, stats) =
-            decrypt_ts_segment(&mut runtime.cmg, &runtime.media_tag_id, ACTIVE_URL, &input)
+            decrypt_ts_segment(
+                &mut runtime.cmg,
+                &mut runtime.video_state,
+                &runtime.media_tag_id,
+                ACTIVE_URL,
+                &input,
+            )
                 .with_context(|| {
                     format!(
                         "decrypt TS segment sequence={} url={}",

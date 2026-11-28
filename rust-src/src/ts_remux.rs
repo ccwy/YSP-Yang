@@ -33,9 +33,9 @@ pub struct RemuxStats {
 
 #[derive(Debug, Default)]
 pub struct CmgVideoState {
-    live_sps_enabled: bool,
-    last_sps: Option<Vec<u8>>,
-    last_pps: Option<Vec<u8>>,
+    pub(crate) live_sps_enabled: bool,
+    pub(crate) last_sps: Option<Vec<u8>>,
+    pub(crate) last_pps: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Default)]

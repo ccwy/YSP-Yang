@@ -2,6 +2,7 @@ use anyhow::{anyhow, Result};
 use serde::Serialize;
 
 use crate::cmg::CmgRuntime;
+use crate::ts_remux::CmgVideoState;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct TsDecryptStats {
@@ -53,6 +54,7 @@ struct NalRange {
 
 pub fn decrypt_ts_segment(
     runtime: &mut CmgRuntime,
+    video_state: &mut CmgVideoState,
     media_tag_id: &str,
     active_url: &str,
     input: &[u8],
@@ -76,6 +78,7 @@ pub fn decrypt_ts_segment(
         if packet.pusi {
             flush_pes(
                 runtime,
+                video_state,
                 media_tag_id,
                 active_url,
                 &mut current_pes,
@@ -91,6 +94,7 @@ pub fn decrypt_ts_segment(
     }
     flush_pes(
         runtime,
+        video_state,
         media_tag_id,
         active_url,
         &mut current_pes,
@@ -104,6 +108,7 @@ pub fn decrypt_ts_segment(
 
 fn flush_pes(
     runtime: &mut CmgRuntime,
+    video_state: &mut CmgVideoState,
     media_tag_id: &str,
     active_url: &str,
     chunks: &mut Vec<PesChunk>,
@@ -122,13 +127,14 @@ fn flush_pes(
     };
     chunks.clear();
 
-    let rebuilt = rebuild_pes(runtime, media_tag_id, active_url, &parsed, stats)?;
+    let rebuilt = rebuild_pes(runtime, video_state, media_tag_id, active_url, &parsed, stats)?;
     repacketize_pes(output, &parsed.maps, &rebuilt)?;
     Ok(())
 }
 
 fn rebuild_pes(
     runtime: &mut CmgRuntime,
+    video_state: &mut CmgVideoState,
     media_tag_id: &str,
     active_url: &str,
     parsed: &ParsedPes,
@@ -159,17 +165,34 @@ fn rebuild_pes(
 
         let nal_type = data[0] & 0x1f;
         if nal_type == 7 {
-            // 清除 SPS 约束字节里的 CMG 加密标记位（低 2 位），使 hls.js/MSE 能正确解析 avc1 codec，
-            // 解决 bufferAddCodecError；不改 profile/level、不动任何 PES/PCR/时间戳，iOS 播放不受影响。
+            // 读 SPS 加密标记位（低 2 位）：1/2=该流视频为“加密”(需解密)，其它=“明文”(绝不能解密)。
+            let marker = if data.len() > 2 { data[2] & 0x03 } else { 0 };
+            video_state.live_sps_enabled = marker == 1 || marker == 2;
+            // 清掉 SPS 约束字节低 2 位的标记(保留高位约束位)，便于 hls.js/MSE 解析 avc1；
+            // 不改 profile/level、不动时间戳/PES。
             let mut sps = data.to_vec();
             if sps.len() > 2 {
                 sps[2] &= 0xFC;
             }
+            video_state.last_sps = Some(sps.clone());
             rebuilt.extend_from_slice(&sps);
             cursor = nal.end;
             continue;
         }
+        if nal_type == 8 {
+            video_state.last_pps = Some(data.to_vec());
+            rebuilt.extend_from_slice(data);
+            cursor = nal.end;
+            continue;
+        }
         if !matches!(nal_type, 1 | 5) {
+            rebuilt.extend_from_slice(data);
+            cursor = nal.end;
+            continue;
+        }
+        // 关键：明文视频（live_sps_enabled=false）直接透传，切勿解密——否则会把好视频解成乱码
+        // （典型现象：有声音、没画面，所有播放器都如此）。只有加密流才走下面解密。
+        if !video_state.live_sps_enabled {
             rebuilt.extend_from_slice(data);
             cursor = nal.end;
             continue;
@@ -530,8 +553,10 @@ mod tests {
     fn decrypts_sample_ts_without_changing_segment_shape() {
         let mut runtime = CmgRuntime::load().unwrap();
         runtime.prime("1778267239522").unwrap();
+        let mut vs = CmgVideoState::default();
         let (output, stats) = decrypt_ts_segment(
             &mut runtime,
+            &mut vs,
             "1778267239522",
             "https://www.yangshipin.cn",
             SAMPLE_TS,
