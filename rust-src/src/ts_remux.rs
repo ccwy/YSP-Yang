@@ -251,36 +251,20 @@ fn append_audio_events(pes: &Pes, events: &mut Vec<MediaEvent>, stats: &mut Remu
     let Some(base_pts) = pes.pts else {
         return;
     };
-    let mut offset = 0usize;
-    let mut index = 0usize;
-    while offset + 7 <= pes.payload.len() {
-        if pes.payload[offset] != 0xff || (pes.payload[offset + 1] & 0xf0) != 0xf0 {
-            offset += 1;
-            continue;
-        }
-        let sample_rate_index = (pes.payload[offset + 2] >> 2) & 0x0f;
-        let sample_rate = AAC_SAMPLE_RATES
-            .get(sample_rate_index as usize)
-            .copied()
-            .unwrap_or(44_100);
-        let frame_length = (((pes.payload[offset + 3] & 0x03) as usize) << 11)
-            | ((pes.payload[offset + 4] as usize) << 3)
-            | ((pes.payload[offset + 5] as usize) >> 5);
-        if frame_length < 7 || offset + frame_length > pes.payload.len() {
-            break;
-        }
-        let delta = ((index as i64) * 1024 * 90_000) / sample_rate as i64;
-        events.push(MediaEvent {
-            kind: EventKind::Audio,
-            dts90: base_pts + delta,
-            pts90: base_pts + delta,
-            data: pes.payload[offset..offset + frame_length].to_vec(),
-            keyframe: false,
-        });
-        stats.audio_sample_count += 1;
-        index += 1;
-        offset += frame_length;
+    if pes.payload.is_empty() {
+        return;
     }
+    // 保留原始音频 PES 载荷与原始 PTS：不拆帧、不重算时间戳。
+    // 使音频时间基与视频(原始 DTS)严格一致，避免 A/V 同步漂移导致 iOS(AVPlayer) 掉帧卡顿；
+    // 输出的仍是干净的 AAC/ADTS PES，hls.js 继续正常解析。
+    events.push(MediaEvent {
+        kind: EventKind::Audio,
+        dts90: base_pts,
+        pts90: base_pts,
+        data: pes.payload.clone(),
+        keyframe: false,
+    });
+    stats.audio_sample_count += 1;
 }
 
 fn mux_events_to_ts(events: &mut Vec<MediaEvent>, state: &mut TsMuxState) -> Vec<u8> {
