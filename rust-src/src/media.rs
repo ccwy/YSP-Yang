@@ -529,7 +529,9 @@ fn reset_runtime_locked(runtime: &mut ChannelRuntime) -> Result<()> {
     runtime.media_tag_id = media_tag_id;
     runtime.cmg = cmg;
     runtime.video_state = CmgVideoState::default();
+    let next_base = runtime.mux_state.next_base_dts;
     runtime.mux_state = TsMuxState::default();
+    runtime.mux_state.next_base_dts = next_base; // 重置会话时保留连续时间线，避免时间戳回跳
     runtime.processed.clear();
     runtime.last_processed_sequence = None;
     runtime.reset_count += 1;

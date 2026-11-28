@@ -41,6 +41,8 @@ pub struct CmgVideoState {
 #[derive(Debug, Default)]
 pub struct TsMuxState {
     continuity: HashMap<u16, u8>,
+    /// 跨分片连续输出时间线的“下一片起始 DTS”。None 表示尚未开始（第一片归一到 0）。
+    pub next_base_dts: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -272,9 +274,23 @@ fn mux_events_to_ts(events: &mut Vec<MediaEvent>, state: &mut TsMuxState) -> Vec
     packets.push(packetize_psi(0x0000, &make_pat_section(), state));
     packets.push(packetize_psi(OUT_PMT_PID, &make_pmt_section(), state));
 
-    // 关键修复：完全按 DTS 稳定排序（同一 DTS 视频优先），不再把“首个视频事件”单独提前写。
-    // 之前提前写首视频会在分片开头造成 DTS 回退 / 音视频交错错乱；iOS(AVPlayer) 对时间戳单调性
-    // 极敏感，导致每个分片边界卡顿。按原始 DTS 顺序输出即可与上游时间戳一致，iOS 顺畅。
+    // ---- 跨分片连续时间线（“分片逻辑”修复）----
+    // 每个分片是独立重封装的；这里把本片整体平移到紧接上一片：第一片归一到 0，
+    // 后续片起始 DTS = 上一片“最后视频帧 DTS + 一帧间隔”，消除片间重叠/缺口，
+    // 使 PTS/DTS/PCR 成为一条连续时间线，避免 iOS(AVPlayer) 在每个分片边界卡顿。
+    if !events.is_empty() {
+        let min_dts = events.iter().map(|e| e.dts90).min().unwrap_or(0);
+        let target = state.next_base_dts.unwrap_or(0);
+        let shift = target - min_dts;
+        if shift != 0 {
+            for e in events.iter_mut() {
+                e.dts90 += shift;
+                e.pts90 += shift;
+            }
+        }
+    }
+
+    // 按 DTS 稳定排序（同一 DTS 视频优先）
     events.sort_by(|a, b| {
         a.dts90.cmp(&b.dts90).then_with(|| match (a.kind, b.kind) {
             (EventKind::Video, EventKind::Audio) => std::cmp::Ordering::Less,
@@ -282,6 +298,25 @@ fn mux_events_to_ts(events: &mut Vec<MediaEvent>, state: &mut TsMuxState) -> Vec
             _ => std::cmp::Ordering::Equal,
         })
     });
+
+    // 计算下一片起始时间 = 本片最后视频帧 DTS + 一帧间隔（取视频 DTS 最小正间隔，缺省 1/30s）
+    let mut vdts: Vec<i64> = events
+        .iter()
+        .filter(|e| e.kind == EventKind::Video)
+        .map(|e| e.dts90)
+        .collect();
+    if let Some(maxv) = vdts.iter().copied().max() {
+        vdts.sort_unstable();
+        let frame = vdts
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .filter(|d| *d > 0)
+            .min()
+            .unwrap_or(3_000)
+            .clamp(1, 90_000);
+        state.next_base_dts = Some(maxv + frame);
+    }
+
     for event in events {
         packets.extend(packetize_event(event, state));
     }
