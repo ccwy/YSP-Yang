@@ -739,6 +739,8 @@ async fn ffmpeg_remux(input: &[u8]) -> Result<Vec<u8>> {
     let mut child = tokio::process::Command::new("ffmpeg")
         .args([
             "-hide_banner", "-loglevel", "error",
+            // 降低 ffmpeg 启动时的“输入探测”开销（默认会整段读一遍再转封装，CPU/延迟高）
+            "-analyzeduration", "0", "-probesize", "400000",
             "-fflags", "+genpts",
             "-f", "mpegts", "-i", "pipe:0",
             "-map", "0", "-c", "copy", "-copyts",
