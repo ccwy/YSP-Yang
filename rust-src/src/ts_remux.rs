@@ -297,7 +297,8 @@ fn packetize_event(event: &MediaEvent, state: &mut TsMuxState) -> Vec<Vec<u8>> {
             event.pts90,
             event.dts90,
             state,
-            Some((event.dts90, event.keyframe)),
+            // 对齐“iOS 顺畅流”：不注入 PCR。此前每帧写 PCR(=DTS) 会让 AVPlayer 时钟抖动→卡帧。
+            None,
         ),
         EventKind::Audio => packetize_pes(
             OUT_AUDIO_PID,
