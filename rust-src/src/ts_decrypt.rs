@@ -158,6 +158,17 @@ fn rebuild_pes(
         runtime.update(media_tag_id)?;
 
         let nal_type = data[0] & 0x1f;
+        if nal_type == 7 {
+            // 清除 SPS 约束字节里的 CMG 加密标记位（低 2 位），使 hls.js/MSE 能正确解析 avc1 codec，
+            // 解决 bufferAddCodecError；不改 profile/level、不动任何 PES/PCR/时间戳，iOS 播放不受影响。
+            let mut sps = data.to_vec();
+            if sps.len() > 2 {
+                sps[2] &= 0xFC;
+            }
+            rebuilt.extend_from_slice(&sps);
+            cursor = nal.end;
+            continue;
+        }
         if !matches!(nal_type, 1 | 5) {
             rebuilt.extend_from_slice(data);
             cursor = nal.end;
