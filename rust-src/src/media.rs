@@ -331,7 +331,7 @@ impl MediaPipeline {
             ));
         }
         let input = response.bytes().await?;
-        let (output, stats) =
+        let (decrypted, stats) =
             decrypt_ts_segment(
                 &mut runtime.cmg,
                 &mut runtime.video_state,
@@ -345,6 +345,12 @@ impl MediaPipeline {
                         segment.sequence, segment.url
                     )
                 })?;
+        // 全量转封装：把（已解密正确的）原始 TS 交给 ffmpeg 重新封装成标准新 TS。
+        // 产物与上游字节不同(抗风控)，且 iOS/盒子/浏览器都认(成熟 muxer)；
+        // -copyts 保留原始 PTS/DTS 时间线，-c copy 只转封装不转码(CPU 很低)。
+        let output = ffmpeg_remux(&decrypted)
+            .await
+            .with_context(|| format!("ffmpeg remux segment seq={}", segment.sequence))?;
         dump_segment_if_enabled(
             SegmentDumpMeta {
                 ch: &segment.ch,
@@ -725,6 +731,40 @@ fn new_media_tag_id() -> String {
         .unwrap_or(Duration::ZERO)
         .as_millis();
     now.to_string()
+}
+
+/// 用 ffmpeg 做“全量转封装”：输入一段(已解密)TS，输出一段标准新 TS。
+async fn ffmpeg_remux(input: &[u8]) -> Result<Vec<u8>> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner", "-loglevel", "error",
+            "-fflags", "+genpts",
+            "-f", "mpegts", "-i", "pipe:0",
+            "-map", "0", "-c", "copy", "-copyts",
+            "-muxdelay", "0", "-muxpreload", "0",
+            "-f", "mpegts", "pipe:1",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("spawn ffmpeg")?;
+    let mut stdin = child.stdin.take().context("ffmpeg stdin")?;
+    let data = input.to_vec();
+    let writer = tokio::spawn(async move {
+        let _ = stdin.write_all(&data).await;
+        let _ = stdin.shutdown().await;
+    });
+    let out = child.wait_with_output().await.context("ffmpeg wait")?;
+    let _ = writer.await;
+    if !out.status.success() {
+        anyhow::bail!("ffmpeg remux failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    if out.stdout.is_empty() {
+        anyhow::bail!("ffmpeg remux produced empty output");
+    }
+    Ok(out.stdout)
 }
 
 fn dump_segment_if_enabled(meta: SegmentDumpMeta<'_>, input: &[u8], output: &[u8]) -> Result<()> {
