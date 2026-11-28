@@ -510,22 +510,16 @@ fn hex_head(bytes: &[u8]) -> String {
 }
 
 fn is_retryable_error(error: &anyhow::Error) -> bool {
-    let message = error.to_string();
+    let message = error.to_string().to_ascii_lowercase();
+    // 上游取流经常“间歇性”失败（如某些频道偶发 code=12 应版权方要求、5xx、限流等），
+    // 这类用“新设备(guid)重试”往往能过，故都当作可重试。硬性版权封锁重试也拿不到，但重试有界。
     [
-        "408",
-        "425",
-        "429",
-        "500",
-        "502",
-        "503",
-        "504",
-        "timeout",
-        "timed out",
-        "rate",
-        "limit",
+        "408", "425", "429", "500", "502", "503", "504",
+        "timeout", "timed out", "rate", "limit",
+        "iretcode=12", "应版权方", "get_live_info failed",
     ]
     .iter()
-    .any(|needle| message.to_ascii_lowercase().contains(needle))
+    .any(|needle| message.contains(&needle.to_ascii_lowercase()))
 }
 
 fn error_chain(error: &anyhow::Error) -> String {
