@@ -22,6 +22,7 @@ use std::{
 
 use anyhow::Result;
 use axum::{
+    body::Body,
     extract::{Path, State},
     http::{header, HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
@@ -307,6 +308,7 @@ async fn live_playlist(
 
 async fn segment(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((ch, file)): Path<(String, String)>,
 ) -> Response {
     let Some(id) = strip_suffix(&file, ".ts") else {
@@ -335,20 +337,33 @@ async fn segment(
         );
     };
     match state.media.segment(&channel, id).await {
-        Ok(body) => {
-            let mut response = body.into_response();
-            response
-                .headers_mut()
-                .insert(header::CONTENT_TYPE, "video/mp2t".parse().unwrap());
-            response.headers_mut().insert(
-                header::CACHE_CONTROL,
-                "public, max-age=300".parse().unwrap(),
-            );
+        Ok(bytes) => {
             {
                 let mut stats = state.stats.lock().await;
                 stats.segment_streamed += 1;
             }
-            response
+            let total = bytes.len();
+            let range = headers.get(header::RANGE).and_then(|value| value.to_str().ok());
+            if let Some((start, end)) = range.and_then(|value| parse_range(value, total)) {
+                let slice = bytes.slice(start..=end);
+                return Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_TYPE, "video/mp2t")
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", start, end, total))
+                    .header(header::CONTENT_LENGTH, (end - start + 1).to_string())
+                    .header(header::CACHE_CONTROL, "public, max-age=300")
+                    .body(Body::from(slice))
+                    .unwrap();
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "video/mp2t")
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_LENGTH, total.to_string())
+                .header(header::CACHE_CONTROL, "public, max-age=300")
+                .body(Body::from(bytes))
+                .unwrap()
         }
         Err(error) => {
             let mut stats = state.stats.lock().await;
@@ -364,6 +379,34 @@ async fn segment(
 
 fn strip_suffix<'a>(value: &'a str, suffix: &str) -> Option<&'a str> {
     value.strip_suffix(suffix).filter(|value| !value.is_empty())
+}
+
+fn parse_range(header_value: &str, total: usize) -> Option<(usize, usize)> {
+    if total == 0 {
+        return None;
+    }
+    let spec = header_value.trim().strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (start_str, end_str) = first.split_once('-')?;
+    let (start, end) = if start_str.trim().is_empty() {
+        let suffix: usize = end_str.trim().parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        (total.saturating_sub(suffix), total - 1)
+    } else {
+        let start: usize = start_str.trim().parse().ok()?;
+        let end = if end_str.trim().is_empty() {
+            total - 1
+        } else {
+            end_str.trim().parse::<usize>().ok()?.min(total - 1)
+        };
+        (start, end)
+    };
+    if start > end || start >= total {
+        return None;
+    }
+    Some((start, end))
 }
 
 fn load_channels(state: &AppState) -> Result<ChannelDirectory> {

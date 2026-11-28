@@ -288,13 +288,9 @@ fn mux_events_to_ts(events: &mut Vec<MediaEvent>, state: &mut TsMuxState) -> Vec
     packets.push(packetize_psi(0x0000, &make_pat_section(), state));
     packets.push(packetize_psi(OUT_PMT_PID, &make_pmt_section(), state));
 
-    let first_video_index = events
-        .iter()
-        .position(|event| event.kind == EventKind::Video);
-    if let Some(index) = first_video_index {
-        let first_video = events.remove(index);
-        packets.extend(packetize_event(&first_video, state));
-    }
+    // 关键修复：完全按 DTS 稳定排序（同一 DTS 视频优先），不再把“首个视频事件”单独提前写。
+    // 之前提前写首视频会在分片开头造成 DTS 回退 / 音视频交错错乱；iOS(AVPlayer) 对时间戳单调性
+    // 极敏感，导致每个分片边界卡顿。按原始 DTS 顺序输出即可与上游时间戳一致，iOS 顺畅。
     events.sort_by(|a, b| {
         a.dts90.cmp(&b.dts90).then_with(|| match (a.kind, b.kind) {
             (EventKind::Video, EventKind::Audio) => std::cmp::Ordering::Less,

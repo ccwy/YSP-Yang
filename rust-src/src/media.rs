@@ -5,10 +5,7 @@ use std::{
 };
 
 use anyhow::{anyhow, Context, Result};
-use axum::{
-    body::Body,
-    http::{HeaderMap, Uri},
-};
+use axum::http::{HeaderMap, Uri};
 use bytes::Bytes;
 use reqwest::Client;
 use serde::Serialize;
@@ -175,10 +172,18 @@ impl MediaPipeline {
             format!("#EXT-X-TARGETDURATION:{target_duration}"),
             format!("#EXT-X-MEDIA-SEQUENCE:{}", live_segments[0].sequence),
         ];
+        let total_duration: f64 = live_segments.iter().map(|s| s.duration.max(0.0)).sum();
+        let now_wall_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_millis() as i64;
+        let mut pdt_cursor_ms = now_wall_ms - (total_duration * 1000.0) as i64;
         {
             let mut state = self.state.lock().await;
             for segment in &live_segments {
                 state.segments.insert(segment.id.clone(), segment.clone());
+                lines.push(format!("#EXT-X-PROGRAM-DATE-TIME:{}", rfc3339_ms(pdt_cursor_ms)));
+                pdt_cursor_ms += (segment.duration.max(0.0) * 1000.0) as i64;
                 lines.push(format!("#EXTINF:{:.3},", segment.duration));
                 let url = abs_url(
                     headers,
@@ -193,7 +198,7 @@ impl MediaPipeline {
         Ok(format!("{}\n", lines.join("\n")))
     }
 
-    pub async fn segment(&self, channel: &Channel, id: &str) -> Result<Body> {
+    pub async fn segment(&self, channel: &Channel, id: &str) -> Result<Bytes> {
         let segment = {
             let state = self.state.lock().await;
             state.segments.get(id).cloned()
@@ -205,7 +210,7 @@ impl MediaPipeline {
         let runtime = self.runtime_for_channel(&segment.livepid).await?;
         runtime.lock().await.last_used_ms = now_ms();
         let bytes = self.process_segment(runtime, segment).await?;
-        Ok(Body::from(bytes))
+        Ok(bytes)
     }
 
     async fn runtime_for_channel(&self, livepid: &str) -> Result<Arc<Mutex<ChannelRuntime>>> {
@@ -680,6 +685,30 @@ fn now_ms() -> u128 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
         .as_millis()
+}
+
+/// Unix 毫秒 -> RFC3339(UTC) 字符串，用于 #EXT-X-PROGRAM-DATE-TIME。
+fn rfc3339_ms(epoch_ms: i64) -> String {
+    let ms = epoch_ms.rem_euclid(1000) as u32;
+    let secs = epoch_ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (h, mi, se) = ((rem / 3600) as u32, ((rem % 3600) / 60) as u32, (rem % 60) as u32);
+    let (y, m, d) = civil_from_days(days);
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", y, m, d, h, mi, se, ms)
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 fn new_media_tag_id() -> String {
