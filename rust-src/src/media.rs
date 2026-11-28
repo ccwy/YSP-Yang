@@ -5,10 +5,7 @@ use std::{
 };
 
 use anyhow::{anyhow, Context, Result};
-use axum::{
-    body::Body,
-    http::{HeaderMap, Uri},
-};
+use axum::http::{HeaderMap, Uri};
 use bytes::Bytes;
 use reqwest::Client;
 use serde::Serialize;
@@ -27,7 +24,8 @@ use crate::{
     },
     live::LiveClient,
     prefix::{abs_url, append_recursive_prefix},
-    ts_remux::{decrypt_and_remux_ts, CmgVideoState, RemuxStats, TsMuxState},
+    ts_decrypt::{decrypt_ts_segment, TsDecryptStats},
+    ts_remux::{CmgVideoState, TsMuxState},
 };
 
 #[derive(Clone)]
@@ -69,7 +67,7 @@ struct ChannelRuntime {
 #[derive(Clone)]
 struct ProcessedSegment {
     bytes: Bytes,
-    stats: RemuxStats,
+    stats: TsDecryptStats,
 }
 
 #[derive(Serialize)]
@@ -84,7 +82,7 @@ struct SegmentDumpMeta<'a> {
     reset_count: u64,
     input_bytes: usize,
     output_bytes: usize,
-    stats: RemuxStats,
+    stats: TsDecryptStats,
 }
 
 #[derive(Debug)]
@@ -175,10 +173,21 @@ impl MediaPipeline {
             format!("#EXT-X-TARGETDURATION:{target_duration}"),
             format!("#EXT-X-MEDIA-SEQUENCE:{}", live_segments[0].sequence),
         ];
+        let total_duration: f64 = live_segments.iter().map(|s| s.duration.max(0.0)).sum();
+        let now_wall_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_millis() as i64;
+        let mut pdt_cursor_ms = now_wall_ms - (total_duration * 1000.0) as i64;
         {
             let mut state = self.state.lock().await;
             for segment in &live_segments {
                 state.segments.insert(segment.id.clone(), segment.clone());
+                lines.push(format!(
+                    "#EXT-X-PROGRAM-DATE-TIME:{}",
+                    rfc3339_ms(pdt_cursor_ms)
+                ));
+                pdt_cursor_ms += (segment.duration.max(0.0) * 1000.0) as i64;
                 lines.push(format!("#EXTINF:{:.3},", segment.duration));
                 let url = abs_url(
                     headers,
@@ -193,7 +202,7 @@ impl MediaPipeline {
         Ok(format!("{}\n", lines.join("\n")))
     }
 
-    pub async fn segment(&self, channel: &Channel, id: &str) -> Result<Body> {
+    pub async fn segment(&self, channel: &Channel, id: &str) -> Result<Bytes> {
         let segment = {
             let state = self.state.lock().await;
             state.segments.get(id).cloned()
@@ -205,7 +214,7 @@ impl MediaPipeline {
         let runtime = self.runtime_for_channel(&segment.livepid).await?;
         runtime.lock().await.last_used_ms = now_ms();
         let bytes = self.process_segment(runtime, segment).await?;
-        Ok(Body::from(bytes))
+        Ok(bytes)
     }
 
     async fn runtime_for_channel(&self, livepid: &str) -> Result<Arc<Mutex<ChannelRuntime>>> {
@@ -322,20 +331,14 @@ impl MediaPipeline {
             ));
         }
         let input = response.bytes().await?;
-        let (output, stats) = decrypt_and_remux_ts(
-            &mut runtime.cmg,
-            &mut runtime.video_state,
-            &mut runtime.mux_state,
-            &runtime.media_tag_id,
-            ACTIVE_URL,
-            &input,
-        )
-        .with_context(|| {
-            format!(
-                "decrypt TS segment sequence={} url={}",
-                segment.sequence, segment.url
-            )
-        })?;
+        let (output, stats) =
+            decrypt_ts_segment(&mut runtime.cmg, &runtime.media_tag_id, ACTIVE_URL, &input)
+                .with_context(|| {
+                    format!(
+                        "decrypt TS segment sequence={} url={}",
+                        segment.sequence, segment.url
+                    )
+                })?;
         dump_segment_if_enabled(
             SegmentDumpMeta {
                 ch: &segment.ch,
@@ -362,18 +365,14 @@ impl MediaPipeline {
                 output_bytes = output.len(),
                 media_tag_id = %runtime.media_tag_id,
                 vmp_tag = %runtime.cmg.vmp_tag(),
-                video_pid = stats.input_video_pid,
-                audio_pid = stats.input_audio_pid,
-                video_samples = stats.video_sample_count,
-                audio_samples = stats.audio_sample_count,
+                video_pid = stats.video_pid,
                 nal_count = stats.nal_count,
                 decoded_nals = stats.decoded_nals,
                 changed_nals = stats.changed_nals,
                 changed_bytes = stats.changed_bytes,
                 shorter_nals = stats.shorter_nals,
-                sps_side_effects = stats.sps_side_effects,
                 reset_count = runtime.reset_count,
-                "decrypted and remuxed TS segment"
+                "decrypted TS segment (in-place)"
             );
         }
         let processed = ProcessedSegment {
@@ -680,6 +679,38 @@ fn now_ms() -> u128 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
         .as_millis()
+}
+
+/// 把 Unix 毫秒格式化为 RFC3339（UTC，带毫秒 Z），用于 #EXT-X-PROGRAM-DATE-TIME。
+fn rfc3339_ms(epoch_ms: i64) -> String {
+    let ms = epoch_ms.rem_euclid(1000) as u32;
+    let secs = epoch_ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (h, mi, se) = (
+        (rem / 3600) as u32,
+        ((rem % 3600) / 60) as u32,
+        (rem % 60) as u32,
+    );
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        y, m, d, h, mi, se, ms
+    )
+}
+
+/// 由「自 1970-01-01 起的天数」求公历 (年,月,日)（Howard Hinnant civil_from_days 算法）。
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 fn new_media_tag_id() -> String {
